@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-use crate::parser::parse_i18n_file_with_record_name;
+use crate::parser::{find_record_bounds, has_type_field};
 use crate::types::Translation;
 
 pub fn add_translation_with_record_name(
@@ -20,12 +20,12 @@ pub fn add_translation_with_record_name(
     let has_trailing_newline = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
 
-    // Parse the file to find insertion points
-    let parse_result = parse_i18n_file_with_record_name(path, record_name, languages)?;
+    // Find the insertion points
+    let bounds = find_record_bounds(&lines, record_name, languages)?;
 
     // Insert from bottom to top so line numbers stay valid
     // First: insert into language records (sorted by start_line descending)
-    let mut sorted_bounds = parse_result.lang_bounds.clone();
+    let mut sorted_bounds = bounds.languages;
     sorted_bounds.sort_by(|a, b| b.1.cmp(&a.1));
 
     for (lang, start, end) in &sorted_bounds {
@@ -45,11 +45,7 @@ pub fn add_translation_with_record_name(
     }
 
     // Last: insert into type definition (comes before language records in the file)
-    let type_insertion_line = find_last_field_line(
-        &lines,
-        parse_result.type_start_line,
-        parse_result.type_end_line,
-    );
+    let type_insertion_line = find_last_field_line(&lines, bounds.type_start, bounds.type_end);
     insert_type_field(
         &mut lines,
         type_insertion_line,
@@ -177,11 +173,9 @@ pub fn remove_translation_with_record_name(
     let has_trailing_newline = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
 
-    // Parse the file to find the translation
-    let parse_result = parse_i18n_file_with_record_name(path, record_name, languages)?;
-
     // Check if the key exists
-    if !parse_result.translations.contains_key(key) {
+    let bounds = find_record_bounds(&lines, record_name, languages)?;
+    if !has_type_field(&lines, &bounds, key) {
         // Remove backup before returning error
         let _ = fs::remove_file(&backup_path);
         anyhow::bail!("Translation '{}' not found", key);
@@ -211,11 +205,12 @@ pub fn remove_translation_with_record_name(
 
 fn remove_type_field(lines: &mut Vec<String>, key: &str) {
     // Find the line containing the type field
+    let head = format!(" {} :", key);
     let mut field_idx = None;
     let mut is_first_field = false;
 
     for (i, line) in lines.iter().enumerate() {
-        if line.contains(&format!(" {} :", key)) {
+        if line.contains(&head) {
             field_idx = Some(i);
             // Check if this is the first field (no leading comma)
             let trimmed = line.trim_start();
@@ -258,23 +253,22 @@ fn remove_record_field(lines: &mut Vec<String>, key: &str) {
     let mut is_first_field = false;
 
     // Find the field - it might be preceded by a comma on the previous line
+    let head = format!("{} =", key);
+    let head_after_comma = format!(", {}", head);
     for (i, line) in lines.iter().enumerate() {
         // Check if this line has a comma followed by our field on the next line
-        if i + 1 < lines.len()
-            && line.trim().ends_with(',')
-            && lines[i + 1].contains(&format!("{} =", key))
-        {
+        if i + 1 < lines.len() && line.trim().ends_with(',') && lines[i + 1].contains(&head) {
             comma_line_idx = Some(i);
             field_start_idx = Some(i + 1);
             break;
         }
         // Check if this line starts with comma and our field
-        if line.trim_start().starts_with(&format!(", {} =", key)) {
+        if line.trim_start().starts_with(&head_after_comma) {
             field_start_idx = Some(i);
             break;
         }
         // Check if this line just has our field (first field in record)
-        if line.contains(&format!("{} =", key)) && !line.trim_start().starts_with(',') {
+        if line.contains(&head) && !line.trim_start().starts_with(',') {
             field_start_idx = Some(i);
             is_first_field = true;
             break;

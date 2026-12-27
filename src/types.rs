@@ -27,8 +27,6 @@ pub struct RecordField {
 /// Result of parsing an I18n file
 #[derive(Debug)]
 pub struct ParseResult {
-    pub type_start_line: usize,
-    pub type_end_line: usize,
     /// (lang_code, start_line, end_line) for each language record
     pub lang_bounds: Vec<(String, usize, usize)>,
     pub translations: HashMap<String, Translation>,

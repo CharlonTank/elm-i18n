@@ -16,7 +16,9 @@ use crate::config::{config_exists, config_file_path, prompt_setup_message, Confi
 use crate::generator::{
     add_translation_with_record_name, create_i18n_file, remove_translation_with_record_name,
 };
-use crate::parser::{check_key_exists_with_record_name, parse_i18n_file_with_record_name};
+use crate::parser::{
+    check_key_exists_with_record_name, find_record_bounds, parse_i18n_file_with_record_name,
+};
 use crate::replacer::{find_string_occurrences, find_unused_keys, replace_strings};
 use crate::templates::get_i18n_template_with_record_name;
 use crate::types::Translation;
@@ -2417,14 +2419,12 @@ fn handle_modify(
             // Parse the file to find field locations
             let content = std::fs::read_to_string(file)?;
             let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-            let parse_result = parse_i18n_file_with_record_name(file, record_name, languages)?;
+            let bounds = find_record_bounds(&lines, record_name, languages)?;
 
             // For each language we want to modify
             for (lang, new_value) in values {
                 // Find the language record bounds
-                if let Some((_, start, end)) =
-                    parse_result.lang_bounds.iter().find(|(l, _, _)| l == lang)
-                {
+                if let Some((_, start, end)) = bounds.languages.iter().find(|(l, _, _)| l == lang) {
                     // Find the field within this language record
                     let is_function = existing.is_function;
                     let mut field_start = None;

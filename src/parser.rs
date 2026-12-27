@@ -3,6 +3,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::types::{ParseResult, RecordField, Translation, TypeField};
 
@@ -15,29 +16,16 @@ pub fn parse_i18n_file_with_record_name(
         .with_context(|| format!("Failed to read file: {}", path.display()))?;
 
     let lines: Vec<&str> = content.lines().collect();
+    let bounds = find_record_bounds(&lines, record_name, languages)?;
 
-    // Find the type definition with custom record name
-    let type_bounds = find_type_definition_with_name(&lines, record_name)?;
-
-    // Find each language's translation record dynamically
-    let mut lang_bounds = Vec::new();
-    let mut lang_fields: HashMap<String, Vec<RecordField>> = HashMap::new();
-
-    for lang in languages {
-        let capitalized = capitalize_first(lang);
-        let bounds = find_translation_record_with_type(
-            &lines,
-            &format!("translations{}", capitalized),
-            record_name,
-        )
-        .or_else(|_| find_translation_record_with_type(&lines, lang, record_name))?;
-        let fields = parse_record_fields(&lines, bounds.0, bounds.1)?;
-        lang_bounds.push((lang.clone(), bounds.0, bounds.1));
-        lang_fields.insert(lang.clone(), fields);
+    let mut lang_values: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (lang, start, end) in &bounds.languages {
+        let fields = parse_record_fields(&lines, *start, *end);
+        lang_values.insert(lang.clone(), values_by_name(fields));
     }
 
     // Parse all translations
-    let type_fields = parse_type_fields(&lines, type_bounds.0, type_bounds.1)?;
+    let type_fields = parse_type_fields(&lines, bounds.type_start, bounds.type_end);
 
     // Build translation map
     let mut translations = HashMap::new();
@@ -45,10 +33,10 @@ pub fn parse_i18n_file_with_record_name(
     for type_field in &type_fields {
         let mut values = HashMap::new();
         for lang in languages {
-            let value = lang_fields
+            let value = lang_values
                 .get(lang)
-                .and_then(|fields| fields.iter().find(|f| f.name == type_field.name))
-                .map(|f| f.value.clone())
+                .and_then(|values| values.get(&type_field.name))
+                .cloned()
                 .unwrap_or_default();
             values.insert(lang.clone(), value);
         }
@@ -71,11 +59,60 @@ pub fn parse_i18n_file_with_record_name(
     }
 
     Ok(ParseResult {
-        type_start_line: type_bounds.0,
-        type_end_line: type_bounds.1,
-        lang_bounds,
+        lang_bounds: bounds.languages,
         translations,
     })
+}
+
+/// The lines on which the type of a translation file and the record of each
+/// language start and end
+pub struct RecordBounds {
+    pub type_start: usize,
+    pub type_end: usize,
+    pub languages: Vec<(String, usize, usize)>,
+}
+
+/// Find where the records of a translation file are, without reading what is
+/// in them
+pub fn find_record_bounds<L: AsRef<str>>(
+    lines: &[L],
+    record_name: &str,
+    languages: &[String],
+) -> Result<RecordBounds> {
+    let (type_start, type_end) = find_type_definition_with_name(lines, record_name)?;
+    let languages = languages
+        .iter()
+        .map(|lang| {
+            let name = format!("translations{}", capitalize_first(lang));
+            let (start, end) = find_translation_record_with_type(lines, &name, record_name)
+                .or_else(|_| find_translation_record_with_type(lines, lang, record_name))?;
+            Ok((lang.clone(), start, end))
+        })
+        .collect::<Result<_>>()?;
+
+    Ok(RecordBounds {
+        type_start,
+        type_end,
+        languages,
+    })
+}
+
+/// Whether the type of a translation file has the field `key`
+pub fn has_type_field<L: AsRef<str>>(lines: &[L], bounds: &RecordBounds, key: &str) -> bool {
+    parse_type_fields(lines, bounds.type_start, bounds.type_end)
+        .iter()
+        .any(|field| field.name == key)
+}
+
+/// The value of each field of a record by its name, so that a file with
+/// thousands of keys is not searched from its start for every one of them.
+/// A name that comes twice keeps its first value.
+fn values_by_name(fields: Vec<RecordField>) -> HashMap<String, String> {
+    let mut values = HashMap::with_capacity(fields.len());
+    for field in fields {
+        values.entry(field.name).or_insert(field.value);
+    }
+    values
 }
 
 fn capitalize_first(s: &str) -> String {
@@ -86,12 +123,16 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-fn find_type_definition_with_name(lines: &[&str], record_name: &str) -> Result<(usize, usize)> {
+fn find_type_definition_with_name<L: AsRef<str>>(
+    lines: &[L],
+    record_name: &str,
+) -> Result<(usize, usize)> {
+    let head = format!("type alias {}", record_name);
     let mut start = None;
     let mut brace_count = 0;
 
-    for (i, line) in lines.iter().enumerate() {
-        if line.contains(&format!("type alias {}", record_name)) {
+    for (i, line) in lines.iter().map(AsRef::as_ref).enumerate() {
+        if line.contains(&head) {
             start = Some(i);
             continue;
         }
@@ -109,15 +150,15 @@ fn find_type_definition_with_name(lines: &[&str], record_name: &str) -> Result<(
     anyhow::bail!("Could not find {} type definition", record_name)
 }
 
-fn find_translation_record_with_type(
-    lines: &[&str],
+fn find_translation_record_with_type<L: AsRef<str>>(
+    lines: &[L],
     name: &str,
     record_type: &str,
 ) -> Result<(usize, usize)> {
     let mut start = None;
     let mut brace_count = 0;
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().map(AsRef::as_ref).enumerate() {
         if line.starts_with(name) && line.contains(record_type) {
             start = Some(i);
             continue;
@@ -136,17 +177,14 @@ fn find_translation_record_with_type(
     anyhow::bail!("Could not find {} definition", name)
 }
 
-fn parse_type_fields(lines: &[&str], start: usize, end: usize) -> Result<Vec<TypeField>> {
+fn parse_type_fields<L: AsRef<str>>(lines: &[L], start: usize, end: usize) -> Vec<TypeField> {
     let mut fields = Vec::new();
-    let field_regex = Regex::new(r"^\s*,?\s*(\w+)\s*:\s*(.+)$")?;
 
     // Track brace depth to only capture top-level fields
     // Depth 0 = before first {, Depth 1 = inside top-level record, Depth 2+ = inside nested records
     let mut brace_depth = 0;
 
-    for i in (start + 1)..end {
-        let line = lines[i];
-
+    for line in lines[(start + 1).min(end)..end].iter().map(AsRef::as_ref) {
         // Update brace depth BEFORE checking for field
         // Count opening braces
         let open_braces = line.matches('{').count();
@@ -163,40 +201,39 @@ fn parse_type_fields(lines: &[&str], start: usize, end: usize) -> Result<Vec<Typ
         // Only capture fields at the top level (depth 1)
         // Note: first line with { puts us at depth 1, so fields are at depth 1
         if current_depth == 1 || (current_depth == 0 && open_braces > 0) {
-            let normalized_line = strip_leading_record_brace(line);
-            if let Some(captures) = field_regex.captures(normalized_line) {
-                fields.push(TypeField {
-                    name: captures[1].to_string(),
-                    type_annotation: captures[2].trim().to_string(),
-                });
+            match split_field(strip_leading_record_brace(line), ':') {
+                Some((name, annotation)) if !annotation.is_empty() => fields.push(TypeField {
+                    name: name.to_string(),
+                    type_annotation: annotation.trim().to_string(),
+                }),
+                _ => {}
             }
         }
     }
 
-    Ok(fields)
+    fields
 }
 
-fn parse_record_fields(lines: &[&str], start: usize, end: usize) -> Result<Vec<RecordField>> {
+fn parse_record_fields(lines: &[&str], start: usize, end: usize) -> Vec<RecordField> {
     let mut fields = Vec::new();
-    let field_regex = Regex::new(r"^\s*,?\s*(\w+)\s*=\s*(.*)$")?;
-    // Regex to detect if a line starts a new field (starts with optional comma then identifier = ...)
-    let new_field_regex = Regex::new(r"^\s*,?\s*\w+\s*=")?;
+    // Whether a line starts a new field (an optional comma, then identifier = ...)
+    let starts_field = |line: &str| split_field(line, '=').is_some();
 
     let mut i = start + 1;
     while i < end {
         let line = lines[i];
         let normalized_line = strip_leading_record_brace(line);
 
-        if let Some(captures) = field_regex.captures(normalized_line) {
-            let name = captures[1].to_string();
-            let mut value = captures[2].to_string();
+        if let Some((name, value)) = split_field(normalized_line, '=') {
+            let name = name.to_string();
+            let mut value = value.trim_start().to_string();
 
             // Check if this is a multiline value (function or case expression)
             // Only treat as multiline if the next line doesn't start a new field
             if (value.starts_with('\\') || value.contains("case")) && i + 1 < end {
                 // Check if next line is a continuation (not a new field)
                 let next_line = lines[i + 1];
-                if !new_field_regex.is_match(next_line) {
+                if !starts_field(next_line) {
                     let mut j = i + 1;
 
                     // Collect all lines until we find a new field
@@ -204,7 +241,7 @@ fn parse_record_fields(lines: &[&str], start: usize, end: usize) -> Result<Vec<R
                         let current = lines[j];
 
                         // Stop if this line starts a new field
-                        if new_field_regex.is_match(current) {
+                        if starts_field(current) {
                             break;
                         }
 
@@ -229,7 +266,33 @@ fn parse_record_fields(lines: &[&str], start: usize, end: usize) -> Result<Vec<R
         i += 1;
     }
 
-    Ok(fields)
+    fields
+}
+
+/// Split the first line of a field into its name and what follows the
+/// separator: `, name = value` or `name : Type`, with or without the comma.
+///
+/// A translation file has a line for every text in every language, and a
+/// regular expression run on each of them was half of the time of a command.
+fn split_field(line: &str, separator: char) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let line = line.strip_prefix(',').unwrap_or(line).trim_start();
+    let end = line.find(|c| !is_word(c)).unwrap_or(line.len());
+    let (name, rest) = line.split_at(end);
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, rest.trim_start().strip_prefix(separator)?))
+}
+
+/// Whether a regular expression's `\w` matches this character
+fn is_word(c: char) -> bool {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    let word = WORD.get_or_init(|| Regex::new(r"^\w$").expect("the pattern is valid"));
+    word.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 fn strip_leading_record_brace(line: &str) -> &str {
@@ -247,4 +310,65 @@ pub fn check_key_exists_with_record_name(
 ) -> Result<Option<Translation>> {
     let result = parse_i18n_file_with_record_name(path, record_name, languages)?;
     Ok(result.translations.get(key).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The patterns `split_field` stands for
+    fn matched(line: &str, separator: char) -> Option<(String, String)> {
+        let pattern = Regex::new(&format!(r"^\s*,?\s*(\w+)\s*{separator}\s*(.*)$")).unwrap();
+        pattern
+            .captures(line)
+            .map(|captures| (captures[1].to_string(), captures[2].to_string()))
+    }
+
+    #[test]
+    fn a_field_is_split_as_the_regular_expression_would() {
+        let lines = [
+            "    , save = \"Save\"",
+            "    , save= \"Save\"",
+            "    save = \"Save\"",
+            "save=",
+            ",save   =   ",
+            "    , count = \\n ->",
+            "            case n of",
+            "                Ticket.Low -> \"Low\"",
+            "            if n == 1 then",
+            "                { a | b = c }",
+            "    , été = \"Été\"",
+            "    , m² = \"m²\"",
+            "\u{a0}, spaced\u{3000}= \"wide\"",
+            "    , two words = \"no\"",
+            "    , , twice = \"no\"",
+            "    , = \"no name\"",
+            "    -- comment = no",
+            "    }",
+            "    , note : String",
+            "    , note : Int -> String",
+            "note :",
+            "",
+            "   ",
+            ",",
+        ];
+        for line in lines {
+            for separator in ['=', ':'] {
+                let split = split_field(line, separator)
+                    .map(|(name, rest)| (name.to_string(), rest.trim_start().to_string()));
+                assert_eq!(split, matched(line, separator), "{line:?} at {separator:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_comes_twice_keeps_its_first_value() {
+        let field = |name: &str, value: &str| RecordField {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let values = values_by_name(vec![field("a", "1"), field("b", "2"), field("a", "3")]);
+        assert_eq!(values["a"], "1");
+        assert_eq!(values["b"], "2");
+    }
 }

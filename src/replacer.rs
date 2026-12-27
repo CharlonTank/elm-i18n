@@ -644,6 +644,30 @@ pub fn find_unused_keys(
     // Find all uses of translation keys in the codebase
     let mut used_keys = HashSet::new();
 
+    // Look for patterns like <var>.<key> where <var> is a short identifier
+    // This catches t.key, tlp.key, tcs.key, translations.key, etc.
+    // Pattern: word boundary, 1-12 char identifier, dot, then the field name
+    // Uses \p{L} for Unicode letters and \p{N} for Unicode numbers to support accented chars
+    let field_access_pattern =
+        Regex::new(r"(?u)\b[\p{L}_][\p{L}\p{N}_]{0,11}\.([\p{L}_][\p{L}\p{N}_]*)\b").unwrap();
+
+    // Also look for record field accessor functions like .fieldName
+    // In Elm, .fieldName is a function that extracts that field from a record
+    // Pattern: space/comma/etc followed by .identifier (the accessor function)
+    let accessor_pattern =
+        Regex::new(r"(?u)(?:^|[,=\[\({\s])\.([\p{L}_][\p{L}\p{N}_]*)\b").unwrap();
+
+    // Also look for field access after closing paren, like (expression).fieldName
+    // This catches patterns like (I18n.App.translations lang).keyName
+    let paren_access_pattern = Regex::new(r"(?u)\)\.([\p{L}_][\p{L}\p{N}_]*)\b").unwrap();
+
+    // Also look for extensible record type signatures like:
+    // { t | keyName : Type, keyName2 : Type, ... }
+    // This catches keys that are required by type constraints even if not accessed with dot notation
+    // We look for patterns after | in record types, and also keys followed by " : " which is
+    // common in Elm type signatures but NOT in regular assignments (which use " = ")
+    let record_type_pattern = Regex::new(r"(?u)[\|\{,]\s*([\p{L}_][\p{L}\p{N}_]*)\s*:\s*(?:String|Int|Bool|Float|List|Maybe|Dict|Array)").unwrap();
+
     // Walk through all Elm files
     for entry in WalkDir::new(src_dir)
         .into_iter()
@@ -662,14 +686,6 @@ pub fn find_unused_keys(
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read file: {}", path.display()))?;
 
-            // Look for patterns like <var>.<key> where <var> is a short identifier
-            // This catches t.key, tlp.key, tcs.key, translations.key, etc.
-            // Pattern: word boundary, 1-12 char identifier, dot, then the field name
-            // Uses \p{L} for Unicode letters and \p{N} for Unicode numbers to support accented chars
-            let field_access_pattern =
-                Regex::new(r"(?u)\b[\p{L}_][\p{L}\p{N}_]{0,11}\.([\p{L}_][\p{L}\p{N}_]*)\b")
-                    .unwrap();
-
             // Find all matches
             for captures in field_access_pattern.captures_iter(&content) {
                 if let Some(key) = captures.get(1) {
@@ -677,35 +693,21 @@ pub fn find_unused_keys(
                 }
             }
 
-            // Also look for record field accessor functions like .fieldName
-            // In Elm, .fieldName is a function that extracts that field from a record
-            // Pattern: space/comma/etc followed by .identifier (the accessor function)
-            let accessor_pattern =
-                Regex::new(r"(?u)(?:^|[,=\[\({\s])\.([\p{L}_][\p{L}\p{N}_]*)\b").unwrap();
             for captures in accessor_pattern.captures_iter(&content) {
                 if let Some(key) = captures.get(1) {
                     used_keys.insert(key.as_str().to_string());
                 }
             }
 
-            // Also look for field access after closing paren, like (expression).fieldName
-            // This catches patterns like (I18n.App.translations lang).keyName
-            let paren_access_pattern = Regex::new(r"(?u)\)\.([\p{L}_][\p{L}\p{N}_]*)\b").unwrap();
             for captures in paren_access_pattern.captures_iter(&content) {
                 if let Some(key) = captures.get(1) {
                     used_keys.insert(key.as_str().to_string());
                 }
             }
 
-            // Also look for extensible record type signatures like:
-            // { t | keyName : Type, keyName2 : Type, ... }
-            // This catches keys that are required by type constraints even if not accessed with dot notation
-            // We look for patterns after | in record types, and also keys followed by " : " which is
-            // common in Elm type signatures but NOT in regular assignments (which use " = ")
             // Skip I18n files to avoid matching the type alias definitions themselves
             let is_i18n_file = path.to_str().map_or(false, |s| s.contains("I18n"));
             if !is_i18n_file {
-                let record_type_pattern = Regex::new(r"(?u)[\|\{,]\s*([\p{L}_][\p{L}\p{N}_]*)\s*:\s*(?:String|Int|Bool|Float|List|Maybe|Dict|Array)").unwrap();
                 for captures in record_type_pattern.captures_iter(&content) {
                     if let Some(key) = captures.get(1) {
                         used_keys.insert(key.as_str().to_string());
